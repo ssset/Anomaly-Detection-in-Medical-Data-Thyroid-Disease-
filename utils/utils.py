@@ -1,6 +1,8 @@
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import QuantileTransformer
+from torch import nn, torch
+from torch.utils.data import DataLoader, TensorDataset
 
 binary_data = ['on thyroxine', 'query on thyroxine', 'on antithyroid medication', 'sick', 'pregnant', 'thyroid surgery', 'I131 treatment', 
                 'query hypothyroid','query hyperthyroid', 'lithium', 'goitre', 'tumor', 'hypopituitary', 'psych', 'TSH measured', 'T3 measured', 'TT4 measured', 'T4U measured',  'FTI measured']
@@ -55,3 +57,72 @@ def get_fe_parametrs(df: pd.DataFrame) -> tuple[QuantileTransformer, pd.Series, 
     fti_q = df['FTI'].quantile(0.01)
 
     return qt, train_median, train_mad, tsh_q, fti_q, tt4_q
+
+
+class DeepSVDDNetwork(nn.Module):
+    def __init__(self, n_features: int, latent_dim: int = 8, hidden: tuple = (32, 16)):
+        super().__init__()
+        layers = []
+        prev = n_features 
+        for h in hidden:
+            layers += [nn.Linear(prev, h), nn.ReLU()]
+            prev = h 
+        layers.append(nn.Linear(prev, latent_dim))
+        self.encoder = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.encoder(x)
+
+def init_center_c(X_normal, model, device='cpu', eps=0.1):
+    model.eval()
+    X_arr = X_normal.values if hasattr(X_normal, 'values') else X_normal
+    X_tensor = torch.tensor(X_arr, dtype=torch.float32).to(device)
+
+    with torch.no_grad():
+        z = model(X_tensor)
+        c = torch.mean(z, dim=0)
+        c[(c.abs() < eps)] = eps
+
+    return c
+
+def train_svdd(X_normal, n_features, epochs=100, batch_size=512, lr=1e-3,
+            latent_dim=8, hidden=(32, 16), device='cpu', seed=131):
+    torch.manual_seed(seed)
+    model = DeepSVDDNetwork(n_features, latent_dim, hidden).to(device)
+    c = init_center_c(X_normal, model, device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
+
+    X_arr = X_normal.values if hasattr(X_normal, 'values') else X_normal
+    ds = TensorDataset(torch.tensor(X_arr, dtype=torch.float32))
+    dl = DataLoader(ds, batch_size=batch_size, shuffle=True)
+
+    model.train()
+    for _ in range(epochs):
+        for (xb,) in dl:
+            xb = xb.to(device)
+            opt.zero_grad()
+            z = model(xb)
+            loss = torch.mean(torch.sum((z - c)**2, dim=1))
+            loss.backward()
+            opt.step()
+
+    model.eval()
+    return model, c
+
+
+@torch.no_grad()
+def get_svdd_scores(model, c, X, device='cpu', batch_size=4096):
+    model.eval()
+    X_arr = X.values if hasattr(X, 'values') else X
+    X_tensor = torch.tensor(X_arr, dtype=torch.float32)
+
+    scores = np.zeros(len(X_tensor), dtype=np.float32)
+
+    for start in range(0, len(X_tensor), batch_size):
+        xb = X_tensor[start:start + batch_size].to(device)
+        z = model(xb)
+
+        err = torch.sum((z - c)** 2, dim=1).cpu().numpy()
+        scores[start:start + batch_size] = err
+
+    return scores 
